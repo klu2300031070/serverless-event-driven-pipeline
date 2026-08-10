@@ -11,12 +11,12 @@
 ## 1. Problem Statement
 Organizations increasingly rely on real-time event processing for applications such as log analytics, IoT monitoring, e-commerce transactions, and enterprise systems. Most traditional data pipelines use continuously running servers that consume resources even during periods of low traffic, leading to unnecessary infrastructure costs and inefficient resource utilization. Furthermore, scaling these systems to handle sudden traffic spikes requires manual provisioning or complex autoscaling configurations.
 Existing approaches often struggle with:
-•	High infrastructure costs due to always-on servers. 
-•	Limited scalability during unpredictable workloads. 
-•	Increased operational complexity in server management. 
-•	Delayed event processing under heavy load. 
-•	Difficulty monitoring pipeline performance and failures. 
-•	Limited fault tolerance and recovery during system failures. 
+-	High infrastructure costs due to always-on servers. 
+-	Limited scalability during unpredictable workloads. 
+-	Increased operational complexity in server management. 
+-	Delayed event processing under heavy load. 
+-	Difficulty monitoring pipeline performance and failures. 
+-	Limited fault tolerance and recovery during system failures. 
 There is a need for a cloud-native, serverless event-driven data pipeline capable of processing events efficiently while automatically scaling with demand, minimizing operational costs, ensuring reliable processing, and providing real-time monitoring and analytics.
 The proposed solution addresses these challenges by building an event-driven pipeline using serverless compute, message queues, cloud storage, monitoring services, and analytics dashboards. The system will be evaluated by comparing its throughput, cost per event, processing latency, fault recovery, and scalability against a conventional always-on architecture.
 
