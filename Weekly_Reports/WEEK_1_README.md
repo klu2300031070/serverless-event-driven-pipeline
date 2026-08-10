@@ -9,17 +9,16 @@
 ---
 
 ## 1. Problem Statement
-
-The project investigates how an event-driven serverless data pipeline can handle variable workloads while improving resource efficiency, scalability, and operational characteristics compared with an always-on baseline.
-
-The system will use simulated streaming events and evaluate two approaches:
-
-1. An always-on baseline implementation.
-2. A serverless event-driven implementation using cloud-managed services.
-
-The final system will include serverless ingestion, queue-based buffering, transformation, storage, analytics, and a dashboard. The project will compare the approaches using measurable performance, cost, latency, reliability, and recovery metrics.
-
-> The problem statement has already been approved and submitted as part of the project charter. This README records the engineering definition derived from that approved problem.
+Organizations increasingly rely on real-time event processing for applications such as log analytics, IoT monitoring, e-commerce transactions, and enterprise systems. Most traditional data pipelines use continuously running servers that consume resources even during periods of low traffic, leading to unnecessary infrastructure costs and inefficient resource utilization. Furthermore, scaling these systems to handle sudden traffic spikes requires manual provisioning or complex autoscaling configurations.
+Existing approaches often struggle with:
+•	High infrastructure costs due to always-on servers. 
+•	Limited scalability during unpredictable workloads. 
+•	Increased operational complexity in server management. 
+•	Delayed event processing under heavy load. 
+•	Difficulty monitoring pipeline performance and failures. 
+•	Limited fault tolerance and recovery during system failures. 
+There is a need for a cloud-native, serverless event-driven data pipeline capable of processing events efficiently while automatically scaling with demand, minimizing operational costs, ensuring reliable processing, and providing real-time monitoring and analytics.
+The proposed solution addresses these challenges by building an event-driven pipeline using serverless compute, message queues, cloud storage, monitoring services, and analytics dashboards. The system will be evaluated by comparing its throughput, cost per event, processing latency, fault recovery, and scalability against a conventional always-on architecture.
 
 ---
 
@@ -38,21 +37,13 @@ For the implementation phase, validation will be supported through controlled ex
 - Compare throughput, latency, cost per event, error rate, and recovery behavior.
 - Record experiment configurations and results in version-controlled evidence.
 
-### Evidence structure
 
-```text
-evidence/
-├── baseline/
-├── serverless/
-├── failures/
-└── benchmarks/
-```
 
 ---
 
-## 3. Stakeholder / Beneficiary Definition
+## 3. Stakeholders
 
-### Primary beneficiaries
+### Primary roles beneficiaries
 
 - Cloud engineers
 - DevOps engineers
