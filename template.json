@@ -1,0 +1,512 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Serverless UserService with DynamoDB, API Gateway, a stack-managed EventBridge bus and subscriber, and Brevo transactional email.",
+  "Resources": {
+    "UserEventsBus": {
+      "Type": "AWS::Events::EventBus",
+      "Properties": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-user-events"
+        }
+      }
+    },
+    "UsersTable": {
+      "Type": "AWS::DynamoDB::Table",
+      "Properties": {
+        "TableName": "Users",
+        "BillingMode": "PAY_PER_REQUEST",
+        "AttributeDefinitions": [
+          {
+            "AttributeName": "userid",
+            "AttributeType": "S"
+          }
+        ],
+        "KeySchema": [
+          {
+            "AttributeName": "userid",
+            "KeyType": "HASH"
+          }
+        ]
+      }
+    },
+    "UserServiceRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "UserServiceLambdaRole",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "DynamoDBAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:PutItem",
+                    "dynamodb:GetItem",
+                    "dynamodb:Scan",
+                    "dynamodb:UpdateItem"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "UsersTable",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "CloudWatchLogsAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogGroup",
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": "*"
+                }
+              ]
+            }
+          },
+          {
+            "PolicyName": "EventBridgePutEvents",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "events:PutEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "UserEventsBus",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "UserService": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "UserService",
+        "Runtime": "nodejs22.x",
+        "Handler": "index.handler",
+        "Role": {
+          "Fn::GetAtt": [
+            "UserServiceRole",
+            "Arn"
+          ]
+        },
+        "MemorySize": 128,
+        "Environment": {
+          "Variables": {
+            "TABLE_NAME": {
+              "Ref": "UsersTable"
+            },
+            "EVENT_BUS_ARN": {
+              "Fn::GetAtt": [
+                "UserEventsBus",
+                "Arn"
+              ]
+            }
+          }
+        },
+        "Code": {
+          "ZipFile": "const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');\nconst { DynamoDBDocumentClient, PutCommand, ScanCommand, GetCommand, UpdateCommand } = require('@aws-sdk/lib-dynamodb');\nconst { EventBridgeClient, PutEventsCommand } = require('@aws-sdk/client-eventbridge');\nconst db = DynamoDBDocumentClient.from(new DynamoDBClient({}));\nconst events = new EventBridgeClient({});\nconst TABLE = process.env.TABLE_NAME;\nconst BUS = process.env.EVENT_BUS_ARN;\nconst validEmail = value => typeof value === 'string' && /^\\S+@\\S+\\.\\S+$/.test(value.trim());\nconst json = (statusCode, payload) => ({ statusCode, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });\nasync function publish(type, user) {\nif (!BUS) throw new Error('Missing EVENT_BUS_ARN environment variable');\nconst result = await events.send(new PutEventsCommand({ Entries: [{ EventBusArn: BUS, Source: 'user.service', DetailType: type, Detail: JSON.stringify({ userid: user.userid, name: user.name, email: user.email }) }] }));\nif (result.FailedEntryCount > 0) {\nconsole.error('EventBridge failed entries:', JSON.stringify(result.Entries));\nthrow new Error('Could not publish ' + type + ' event');\n}\n}\nexports.handler = async event => {\ntry {\nconst method = event.requestContext?.http?.method || event.httpMethod;\nconst userid = event.pathParameters?.userid;\nif (method === 'GET') {\nconst id = event.queryStringParameters?.userid || userid;\nif (id) {\nconst result = await db.send(new GetCommand({ TableName: TABLE, Key: { userid: id } }));\nreturn result.Item ? json(200, { user: result.Item }) : json(404, { message: 'User not found' });\n}\nconst result = await db.send(new ScanCommand({ TableName: TABLE }));\nreturn json(200, { count: result.Count || 0, users: result.Items || [] });\n}\nif (method === 'POST' || method === 'PATCH' || method === 'PUT') {\nif (method !== 'POST' && !userid) return json(400, { message: 'userid path parameter is required' });\nlet body;\ntry { body = JSON.parse(event.body || '{}'); }\ncatch { return json(400, { message: 'Invalid JSON request body' }); }\nif (method === 'POST') {\nif (!body?.userid || !body.name || !body.email) return json(400, { message: \"Fields 'userid', 'name' and 'email' are required\" });\nconst email = String(body.email).trim();\nif (!validEmail(email)) return json(400, { message: \"Field 'email' must be a valid email address\" });\nconst user = { userid: String(body.userid), name: String(body.name), email };\nawait db.send(new PutCommand({ TableName: TABLE, Item: user }));\nawait publish('UserCreated', user);\nreturn json(201, { message: 'User created successfully', user, event: 'UserCreated published' });\n}\nconst expressions = [], names = {}, values = {};\nif (body?.name !== undefined) { expressions.push('#name = :name'); names['#name'] = 'name'; values[':name'] = String(body.name); }\nif (body?.email !== undefined) {\nconst email = String(body.email).trim();\nif (!validEmail(email)) return json(400, { message: \"Field 'email' must be a valid email address\" });\nexpressions.push('#email = :email'); names['#email'] = 'email'; values[':email'] = email;\n}\nif (!expressions.length) return json(400, { message: 'Provide at least one field to update: name or email' });\nconst result = await db.send(new UpdateCommand({ TableName: TABLE, Key: { userid }, UpdateExpression: 'SET ' + expressions.join(', '), ExpressionAttributeNames: names, ExpressionAttributeValues: values, ConditionExpression: 'attribute_exists(userid)', ReturnValues: 'ALL_NEW' }));\nconst user = result.Attributes;\nawait publish('UserUpdated', user);\nreturn json(200, { message: 'User updated successfully', user, event: 'UserUpdated published' });\n}\nreturn json(405, { message: `Method ${method} not allowed` });\n} catch (error) {\nconsole.error('Handler error:', error);\nif (error.name === 'ConditionalCheckFailedException') return json(404, { message: 'User not found' });\nreturn json(500, { message: 'Internal server error', errorType: error.name, error: error.message });\n}\n};"
+        }
+      }
+    },
+    "UserServiceApi": {
+      "Type": "AWS::ApiGatewayV2::Api",
+      "Properties": {
+        "Name": "UserServiceApi",
+        "ProtocolType": "HTTP"
+      }
+    },
+    "UserServiceIntegration": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "DependsOn": "UserService",
+      "Properties": {
+        "ApiId": {
+          "Ref": "UserServiceApi"
+        },
+        "IntegrationType": "AWS_PROXY",
+        "IntegrationUri": {
+          "Fn::GetAtt": [
+            "UserService",
+            "Arn"
+          ]
+        },
+        "PayloadFormatVersion": "2.0"
+      }
+    },
+    "GetAllUsersRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "DependsOn": "UserServiceIntegration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "UserServiceApi"
+        },
+        "RouteKey": "GET /user",
+        "Target": {
+          "Fn::Join": [
+            "",
+            [
+              "integrations/",
+              {
+                "Ref": "UserServiceIntegration"
+              }
+            ]
+          ]
+        }
+      }
+    },
+    "GetUserByIdRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "DependsOn": "UserServiceIntegration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "UserServiceApi"
+        },
+        "RouteKey": "GET /user/{userid}",
+        "Target": {
+          "Fn::Join": [
+            "",
+            [
+              "integrations/",
+              {
+                "Ref": "UserServiceIntegration"
+              }
+            ]
+          ]
+        }
+      }
+    },
+    "CreateUserRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "DependsOn": "UserServiceIntegration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "UserServiceApi"
+        },
+        "RouteKey": "POST /user",
+        "Target": {
+          "Fn::Join": [
+            "",
+            [
+              "integrations/",
+              {
+                "Ref": "UserServiceIntegration"
+              }
+            ]
+          ]
+        }
+      }
+    },
+    "UpdateUserRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "DependsOn": "UserServiceIntegration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "UserServiceApi"
+        },
+        "RouteKey": "PUT /user/{userid}",
+        "Target": {
+          "Fn::Join": [
+            "",
+            [
+              "integrations/",
+              {
+                "Ref": "UserServiceIntegration"
+              }
+            ]
+          ]
+        }
+      }
+    },
+    "UserServiceStage": {
+      "Type": "AWS::ApiGatewayV2::Stage",
+      "DependsOn": [
+        "GetAllUsersRoute",
+        "GetUserByIdRoute",
+        "CreateUserRoute",
+        "UpdateUserRoute",
+        "PatchUserRoute"
+      ],
+      "Properties": {
+        "ApiId": {
+          "Ref": "UserServiceApi"
+        },
+        "StageName": "$default",
+        "AutoDeploy": true
+      }
+    },
+    "UserServiceLambdaPermission": {
+      "Type": "AWS::Lambda::Permission",
+      "DependsOn": "UserServiceApi",
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": {
+          "Ref": "UserService"
+        },
+        "Principal": "apigateway.amazonaws.com",
+        "SourceArn": {
+          "Fn::Sub": "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${UserServiceApi}/*"
+        }
+      }
+    },
+    "ServerlessDashboard": {
+      "Type": "AWS::CloudWatch::Dashboard",
+      "Properties": {
+        "DashboardName": {
+          "Fn::Sub": "${AWS::StackName}-Dashboard"
+        },
+        "DashboardBody": {
+          "Fn::Sub": "{\"start\":\"-3h\",\"periodOverride\":\"auto\",\"widgets\":[{\"type\":\"metric\",\"x\":0,\"y\":0,\"width\":8,\"height\":6,\"properties\":{\"title\":\"Errors\",\"region\":\"${AWS::Region}\",\"view\":\"singleValue\",\"period\":60,\"stat\":\"Sum\",\"metrics\":[[\"AWS/Lambda\",\"Errors\",\"FunctionName\",\"UserService\",{\"label\":\"Errors\",\"stat\":\"Sum\"}]]}},{\"type\":\"metric\",\"x\":8,\"y\":0,\"width\":8,\"height\":6,\"properties\":{\"title\":\"Invocations\",\"region\":\"${AWS::Region}\",\"view\":\"singleValue\",\"period\":60,\"stat\":\"Sum\",\"metrics\":[[\"AWS/Lambda\",\"Invocations\",\"FunctionName\",\"UserService\",{\"label\":\"Invocations\",\"stat\":\"Sum\"}]]}},{\"type\":\"metric\",\"x\":16,\"y\":0,\"width\":8,\"height\":6,\"properties\":{\"title\":\"Duration\",\"region\":\"${AWS::Region}\",\"view\":\"singleValue\",\"period\":60,\"stat\":\"Average\",\"metrics\":[[\"AWS/Lambda\",\"Duration\",\"FunctionName\",\"UserService\",{\"label\":\"Duration\",\"stat\":\"Average\"}]]}},{\"type\":\"metric\",\"x\":0,\"y\":6,\"width\":24,\"height\":8,\"properties\":{\"title\":\"Duration, Invocations, Estimated Cost\",\"region\":\"${AWS::Region}\",\"view\":\"timeSeries\",\"period\":60,\"metrics\":[[\"AWS/Lambda\",\"Duration\",\"FunctionName\",\"UserService\",{\"id\":\"duration\",\"stat\":\"Sum\",\"label\":\"Duration\"}],[\".\",\"Invocations\",\".\",\".\",{\"id\":\"invocations\",\"stat\":\"Sum\",\"label\":\"Invocations\",\"yAxis\":\"right\"}],[{\"expression\":\"(duration / 1000) * (128 / 1024) * 0.0000166667 + invocations * 0.0000002\",\"label\":\"Estimated Lambda Cost\",\"id\":\"cost\",\"yAxis\":\"left\"}]],\"yAxis\":{\"left\":{\"label\":\"Duration / Cost\"},\"right\":{\"label\":\"Invocations\"}},\"legend\":{\"position\":\"bottom\"}}}]}"
+        }
+      }
+    },
+    "PatchUserRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "DependsOn": "UserServiceIntegration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "UserServiceApi"
+        },
+        "RouteKey": "PATCH /user/{userid}",
+        "Target": {
+          "Fn::Join": [
+            "",
+            [
+              "integrations/",
+              {
+                "Ref": "UserServiceIntegration"
+              }
+            ]
+          ]
+        }
+      }
+    },
+    "UserEmailServiceBrevoRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "CloudWatchLogsAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogGroup",
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": "*"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "UserEmailServiceBrevo": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "UserEmailServiceBrevo",
+        "Runtime": "nodejs22.x",
+        "Handler": "index.handler",
+        "Role": {
+          "Fn::GetAtt": [
+            "UserEmailServiceBrevoRole",
+            "Arn"
+          ]
+        },
+        "Timeout": 15,
+        "MemorySize": 128,
+        "Environment": {
+          "Variables": {
+            "BREVO_API_KEY": {
+              "Ref": "BrevoApiKey"
+            },
+            "BREVO_SENDER_EMAIL": {
+              "Ref": "BrevoSenderEmail"
+            },
+            "BREVO_SENDER_NAME": {
+              "Ref": "BrevoSenderName"
+            }
+          }
+        },
+        "Code": {
+          "ZipFile": "const BREVO_API_KEY = process.env.BREVO_API_KEY;\nconst SENDER_EMAIL = process.env.BREVO_SENDER_EMAIL;\nconst SENDER_NAME = process.env.BREVO_SENDER_NAME || 'UserService';\nconst EMAIL_REGEX = /^\\S+@\\S+\\.\\S+$/;\n\nexports.handler = async (event) => {\n  const events = Array.isArray(event) ? event : [event];\n  const results = [];\n\n  for (const eventData of events) {\n    const detailType = eventData['detail-type'];\n    if (detailType !== 'UserCreated') {\n      console.log('Ignoring event type:', detailType);\n      continue;\n    }\n\n    const detail = eventData.detail || {};\n    const { userid, name, email } = detail;\n    if (!email || !name || !userid) {\n      throw new Error('Event detail must include userid, name, and email');\n    }\n    const recipientEmail = String(email).trim();\n    if (!EMAIL_REGEX.test(recipientEmail)) {\n      throw new Error('Event detail email must be a valid email address');\n    }\n    if (!BREVO_API_KEY || !SENDER_EMAIL) {\n      throw new Error('Missing BREVO_API_KEY or BREVO_SENDER_EMAIL environment variable');\n    }\n\n    const response = await fetch('https://api.brevo.com/v3/smtp/email', {\n      method: 'POST',\n      headers: {\n        'accept': 'application/json',\n        'api-key': BREVO_API_KEY,\n        'content-type': 'application/json'\n      },\n      body: JSON.stringify({\n        sender: { name: SENDER_NAME, email: SENDER_EMAIL },\n        to: [{ email: recipientEmail, name }],\n        subject: 'Welcome to UserService',\n        textContent: `Hello ${name},\\n\\nYour user account has been created successfully.\\n\\nUser ID: ${userid}\\n\\nThank you.`\n      })\n    });\n\n    const responseText = await response.text();\n    if (!response.ok) {\n      console.error('Brevo API failed:', response.status, responseText);\n      throw new Error(`Brevo email API returned HTTP ${response.status}`);\n    }\n    results.push({ email: recipientEmail, status: 'accepted', response: responseText });\n    console.log('Brevo accepted the email request; delivery is not confirmed. Response:', responseText);\n  }\n\n  return { statusCode: 200, body: JSON.stringify({ message: 'Brevo email processing complete', results }) };\n};"
+        }
+      }
+    },
+    "UserCreatedSubscriberBrevo": {
+      "Type": "AWS::Events::Rule",
+      "DependsOn": "UserEmailServiceBrevo",
+      "Properties": {
+        "Name": "UserCreatedSubscriberBrevo",
+        "Description": "Sends welcome email for new users through Brevo",
+        "State": "ENABLED",
+        "EventBusName": {
+          "Ref": "UserEventsBus"
+        },
+        "EventPattern": {
+          "detail-type": [
+            "UserCreated"
+          ]
+        },
+        "Targets": [
+          {
+            "Id": "UserCreatedBrevoTarget",
+            "Arn": {
+              "Fn::GetAtt": [
+                "UserEmailServiceBrevo",
+                "Arn"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "UserCreatedSubscriberBrevoPermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": {
+          "Ref": "UserEmailServiceBrevo"
+        },
+        "Principal": "events.amazonaws.com",
+        "SourceArn": {
+          "Fn::GetAtt": [
+            "UserCreatedSubscriberBrevo",
+            "Arn"
+          ]
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "LambdaFunction": {
+      "Description": "Lambda Function",
+      "Value": {
+        "Ref": "UserService"
+      }
+    },
+    "DynamoDBTable": {
+      "Description": "DynamoDB Table",
+      "Value": {
+        "Ref": "UsersTable"
+      }
+    },
+    "ApiEndpoint": {
+      "Description": "API Gateway HTTP API URL",
+      "Value": {
+        "Fn::GetAtt": [
+          "UserServiceApi",
+          "ApiEndpoint"
+        ]
+      }
+    },
+    "GetAllUsersURL": {
+      "Description": "GET all users",
+      "Value": {
+        "Fn::Sub": "${UserServiceApi.ApiEndpoint}/user"
+      }
+    },
+    "CreateUserURL": {
+      "Description": "POST create user",
+      "Value": {
+        "Fn::Sub": "${UserServiceApi.ApiEndpoint}/user"
+      }
+    },
+    "GetUserByIdURL": {
+      "Description": "GET user by ID",
+      "Value": {
+        "Fn::Sub": "${UserServiceApi.ApiEndpoint}/user/{userid}"
+      }
+    },
+    "UpdateUserURL": {
+      "Description": "PUT update user by ID",
+      "Value": {
+        "Fn::Sub": "${UserServiceApi.ApiEndpoint}/user/{userid}"
+      }
+    },
+    "DashboardName": {
+      "Description": "CloudWatch Dashboard",
+      "Value": {
+        "Fn::Sub": "${AWS::StackName}-Dashboard"
+      }
+    },
+    "BrevoEmailLambda": {
+      "Description": "Brevo transactional email Lambda",
+      "Value": {
+        "Ref": "UserEmailServiceBrevo"
+      }
+    },
+    "EventBusArn": {
+      "Description": "ARN of the EventBridge bus created by this stack.",
+      "Value": {
+        "Fn::GetAtt": [
+          "UserEventsBus",
+          "Arn"
+        ]
+      }
+    }
+  },
+  "Parameters": {
+    "BrevoApiKey": {
+      "Type": "String",
+      "NoEcho": true,
+      "MinLength": 1,
+      "Description": "Brevo API key. Enter it during stack deployment/update; do not put it in the template."
+    },
+    "BrevoSenderEmail": {
+      "Type": "String",
+      "Description": "Sender email address verified/authorized in Brevo"
+    },
+    "BrevoSenderName": {
+      "Type": "String",
+      "Default": "UserService",
+      "Description": "Display name shown as the sender"
+    }
+  }
+}
